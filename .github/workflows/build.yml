@@ -52,8 +52,6 @@ jobs:
           cat > p/app/src/main/AndroidManifest.xml <<'EOF_X'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <permission android:name="com.vys.lock.permission.IPC" android:protectionLevel="signature" />
-              <uses-permission android:name="com.vys.lock.permission.IPC" />
               <uses-feature android:name="android.software.leanback" android:required="false" />
               <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
               <queries>
@@ -70,7 +68,7 @@ jobs:
                   android:label="Lock"
                   android:allowBackup="false"
                   android:theme="@style/T">
-                  <activity android:name=".SettingsActivity" android:exported="true" android:process=":ui">
+                  <activity android:name=".SettingsActivity" android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.INFO" />
@@ -80,7 +78,7 @@ jobs:
                           <category android:name="android.intent.category.DEFAULT" />
                       </intent-filter>
                   </activity>
-                  <activity android:name=".PinActivity" android:exported="false" android:excludeFromRecents="true" android:process=":ui" android:hardwareAccelerated="false" />
+                  <activity android:name=".PinActivity" android:exported="false" android:excludeFromRecents="true" />
                   <service
                       android:name=".LockService"
                       android:exported="true"
@@ -99,45 +97,27 @@ jobs:
 
           import android.accessibilityservice.AccessibilityService;
           import android.accessibilityservice.AccessibilityServiceInfo;
-          import android.content.BroadcastReceiver;
-          import android.content.Context;
           import android.content.Intent;
-          import android.content.IntentFilter;
+          import android.content.pm.PackageManager;
           import android.content.pm.ResolveInfo;
-          import android.os.Build;
+          import android.graphics.PixelFormat;
+          import android.view.WindowManager;
           import android.view.accessibility.AccessibilityEvent;
-          import java.util.HashSet;
           import java.util.LinkedHashSet;
 
           public class LockService extends AccessibilityService {
               static volatile String unlocked;
               static volatile boolean showing;
-              boolean wide, reg;
+              static volatile LockService inst;
+              volatile boolean wide;
               String[] homes = new String[0];
-
-              final BroadcastReceiver rx = new BroadcastReceiver() {
-                  @Override
-                  public void onReceive(Context c, Intent i) {
-                      int t = i.getIntExtra("t", 0);
-                      if (t == 1) {
-                          unlocked = i.getStringExtra("p");
-                          showing = false;
-                          wide = true;
-                          apply();
-                      } else if (t == 2) {
-                          showing = false;
-                      } else if (t == 3) {
-                          HashSet<String> s = new HashSet<String>();
-                          String[] l = i.getStringArrayExtra("l");
-                          if (l != null) for (String x : l) s.add(x);
-                          Store.cache = s;
-                          apply();
-                      }
-                  }
-              };
+              WindowManager wm;
+              PinView ov;
+              String ovPkg;
 
               @Override
               protected void onServiceConnected() {
+                  inst = this;
                   wide = false;
                   try {
                       LinkedHashSet<String> s = new LinkedHashSet<String>();
@@ -147,25 +127,14 @@ jobs:
                       }
                       homes = s.toArray(new String[0]);
                   } catch (Exception e) { }
-                  if (!reg) {
-                      IntentFilter f = new IntentFilter(Store.ACT);
-                      if (Build.VERSION.SDK_INT >= 33) {
-                          registerReceiver(rx, f, Store.PERM, null, Context.RECEIVER_NOT_EXPORTED);
-                      } else {
-                          registerReceiver(rx, f, Store.PERM, null);
-                      }
-                      reg = true;
-                  }
                   apply();
                   if (!Store.hasPin(this)) openPin(PinActivity.CREATE_FIRST, null);
               }
 
               @Override
               public boolean onUnbind(Intent i) {
-                  if (reg) {
-                      reg = false;
-                      try { unregisterReceiver(rx); } catch (Exception e) { }
-                  }
+                  inst = null;
+                  hide();
                   return super.onUnbind(i);
               }
 
@@ -177,12 +146,17 @@ jobs:
                       if (wide || homes.length == 0) {
                           i.packageNames = null;
                       } else {
-                          LinkedHashSet<String> n = new LinkedHashSet<String>(Store.current(this));
+                          LinkedHashSet<String> n = new LinkedHashSet<String>(Store.load(this));
                           for (String x : homes) n.add(x);
                           i.packageNames = n.toArray(new String[0]);
                       }
                       setServiceInfo(i);
                   } catch (Exception ex) { }
+              }
+
+              void widen() {
+                  wide = true;
+                  apply();
               }
 
               @Override
@@ -196,19 +170,81 @@ jobs:
                       if (cn != null && cn.toString().equals("android.inputmethodservice.SoftInputWindow")) return;
                       if (p.equals(unlocked)) return;
                       if (Store.isLocked(this, p)) {
-                          if (!showing) {
-                              showing = true;
-                              unlocked = null;
-                              openPin(PinActivity.UNLOCK, p);
-                          }
+                          if (p.equals(ovPkg)) return;
+                          if (ov != null) hide();
+                          else if (showing) return;
+                          showing = true;
+                          unlocked = null;
+                          showLock(p);
                       } else {
                           unlocked = null;
+                          if (ov != null) hide();
                           if (wide && !showing) {
                               wide = false;
                               apply();
                           }
                       }
                   } catch (Exception ex) { }
+              }
+
+              // Kilit ekranı, erişilebilirlik katmanı olarak gösterilir: arka plandan etkinlik başlatma
+              // kısıtlamalarına (ana ekrana basıldıktan sonra gecikme gibi) takılmaz ve daha hızlı açılır.
+              void showLock(final String pkg) {
+                  try {
+                      String label = pkg;
+                      try {
+                          PackageManager pm = getPackageManager();
+                          label = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString();
+                      } catch (Exception e) { }
+                      if (wm == null) wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                      final PinView v = new PinView(this, PinActivity.UNLOCK, label, Store.modern(this), true, new PinView.Cb() {
+                          @Override
+                          public void done(boolean ok) {
+                              unlocked = pkg;
+                              hide();
+                              wide = true;
+                              apply();
+                          }
+
+                          @Override
+                          public void back() {
+                              hide();
+                              performGlobalAction(GLOBAL_ACTION_HOME);
+                          }
+                      });
+                      ov = v;
+                      ovPkg = pkg;
+                      wm.addView(v, new WindowManager.LayoutParams(-1, -1,
+                              WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                              WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                                      | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                              PixelFormat.OPAQUE));
+                      // Kumanda tuşlarını alamıyorsa (cihaza göre değişebilir) eski yönteme dön.
+                      v.postDelayed(new Runnable() {
+                          @Override
+                          public void run() {
+                              if (ov == v && !v.hasWindowFocus()) {
+                                  hide();
+                                  showing = true;
+                                  openPin(PinActivity.UNLOCK, pkg);
+                              }
+                          }
+                      }, 700);
+                  } catch (Exception ex) {
+                      ov = null;
+                      ovPkg = null;
+                      openPin(PinActivity.UNLOCK, pkg);
+                  }
+              }
+
+              void hide() {
+                  showing = false;
+                  ovPkg = null;
+                  PinView v = ov;
+                  ov = null;
+                  if (v != null && wm != null) {
+                      try { wm.removeView(v); } catch (Exception e) { }
+                  }
               }
 
               void openPin(int mode, String pkg) {
@@ -229,17 +265,100 @@ jobs:
           cat > p/app/src/main/java/com/vys/lock/PinActivity.java <<'EOF_X'
           package com.vys.lock;
 
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.os.Bundle;
+
+          // Ayarlar için şifre doğrulama/oluşturma. Kilit ekranı normalde LockService içindeki katmandır;
+          // katman açılamazsa UNLOCK modu yedek olarak burada çalışır.
+          public class PinActivity extends Activity implements PinView.Cb {
+              static final int UNLOCK = 0, VERIFY = 1, CREATE = 2, CREATE_FIRST = 3;
+              int mode;
+              String pkg;
+              boolean fin;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  mode = getIntent().getIntExtra("m", UNLOCK);
+                  pkg = getIntent().getStringExtra("p");
+                  String title = "Lock";
+                  if (mode == UNLOCK && pkg != null) {
+                      try {
+                          PackageManager pm = getPackageManager();
+                          title = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString();
+                      } catch (Exception e) { }
+                  }
+                  setContentView(new PinView(this, mode, title, Store.modern(this), false, this));
+                  overridePendingTransition(0, 0);
+              }
+
+              @Override
+              public void done(boolean ok) {
+                  fin = true;
+                  if (mode == UNLOCK) {
+                      LockService.unlocked = pkg;
+                      LockService.showing = false;
+                      LockService sv = LockService.inst;
+                      if (sv != null) sv.widen();
+                  }
+                  setResult(RESULT_OK);
+                  if (mode == CREATE_FIRST) {
+                      SettingsActivity.fresh = true;
+                      startActivity(new Intent(this, SettingsActivity.class));
+                  }
+                  finish();
+                  overridePendingTransition(0, 0);
+              }
+
+              @Override
+              public void back() { }
+
+              void goHome() {
+                  try {
+                      startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                  } catch (Exception e) { }
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (mode == UNLOCK) {
+                      LockService.showing = false;
+                      goHome();
+                  }
+                  finish();
+                  overridePendingTransition(0, 0);
+              }
+
+              @Override
+              protected void onStop() {
+                  super.onStop();
+                  if (mode == UNLOCK) LockService.showing = false;
+                  if (!fin && !isFinishing()) {
+                      if (mode == UNLOCK) goHome();
+                      finish();
+                  }
+              }
+
+              @Override
+              protected void onDestroy() {
+                  super.onDestroy();
+                  if (mode == UNLOCK) LockService.showing = false;
+              }
+          }
+          EOF_X
+          cat > p/app/src/main/java/com/vys/lock/PinView.java <<'EOF_X'
+          package com.vys.lock;
+
           import android.animation.Animator;
           import android.animation.AnimatorListenerAdapter;
           import android.animation.ObjectAnimator;
-          import android.app.Activity;
           import android.content.Context;
-          import android.content.Intent;
-          import android.content.pm.PackageManager;
           import android.graphics.Canvas;
           import android.graphics.Color;
           import android.graphics.Paint;
-          import android.os.Bundle;
           import android.view.Gravity;
           import android.view.KeyEvent;
           import android.view.View;
@@ -247,12 +366,20 @@ jobs:
           import android.widget.LinearLayout;
           import android.widget.TextView;
 
-          public class PinActivity extends Activity {
-              static final int UNLOCK = 0, VERIFY = 1, CREATE = 2, CREATE_FIRST = 3;
+          // PIN ekranı. Hem erişilebilirlik katmanı (kilit ekranı) hem de PinActivity (ayarlar) içinde kullanılır.
+          class PinView extends FrameLayout {
+              interface Cb {
+                  void done(boolean ok);
+                  void back();
+              }
+
               static final String[][] ROWS = {{"1", "2", "3"}, {"4", "5", "6"}, {"7", "8", "9"}, {"←", "0", ""}};
-              int mode, row;
-              String pkg, pin = "", first;
-              boolean done, busy, modern;
+              final int mode;
+              final boolean modern, ownBack;
+              final Cb cb;
+              int row;
+              String pin = "", first;
+              boolean fin, busy;
               float d;
               LinearLayout col, dotRow;
               TextView sub;
@@ -295,39 +422,33 @@ jobs:
                   }
               }
 
-              @Override
-              protected void onCreate(Bundle b) {
-                  super.onCreate(b);
-                  Store.up();
-                  d = getResources().getDisplayMetrics().density;
-                  modern = Store.modern(this);
-                  mode = getIntent().getIntExtra("m", UNLOCK);
-                  pkg = getIntent().getStringExtra("p");
-                  String title = "Lock", subText = "Şifreyi gir";
-                  if (mode == UNLOCK && pkg != null) {
-                      try {
-                          PackageManager pm = getPackageManager();
-                          title = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString();
-                      } catch (Exception e) { }
-                  } else if (mode >= CREATE) {
+              PinView(Context ctx, int mode, String title, boolean modern, boolean ownBack, Cb cb) {
+                  super(ctx);
+                  this.mode = mode;
+                  this.modern = modern;
+                  this.ownBack = ownBack;
+                  this.cb = cb;
+                  d = ctx.getResources().getDisplayMetrics().density;
+                  setBackgroundColor(0xFF0B0F14);
+                  String subText = "Şifreyi gir";
+                  if (mode >= PinActivity.CREATE) {
                       title = "Yeni şifre";
                       subText = "4 haneli bir şifre belirle";
                   }
 
-                  FrameLayout root = new FrameLayout(this);
-                  col = new LinearLayout(this);
+                  col = new LinearLayout(ctx);
                   col.setOrientation(LinearLayout.VERTICAL);
                   col.setGravity(Gravity.CENTER);
-                  root.addView(col, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+                  addView(col, new FrameLayout.LayoutParams(-1, -1));
 
-                  TextView t = new TextView(this);
+                  TextView t = new TextView(ctx);
                   t.setText(title);
                   t.setTextSize(30);
                   t.setTextColor(Color.WHITE);
                   t.setGravity(Gravity.CENTER);
                   col.addView(t);
 
-                  sub = new TextView(this);
+                  sub = new TextView(ctx);
                   sub.setText(subText);
                   sub.setTextSize(16);
                   sub.setTextColor(0xFF8A98AA);
@@ -336,10 +457,10 @@ jobs:
                   sp.setMargins(0, dp(4), 0, dp(14));
                   col.addView(sub, sp);
 
-                  dotRow = new LinearLayout(this);
+                  dotRow = new LinearLayout(ctx);
                   dotRow.setGravity(Gravity.CENTER);
                   for (int i = 0; i < 4; i++) {
-                      Dot v = new Dot(this);
+                      Dot v = new Dot(ctx);
                       LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(14), dp(14));
                       lp.setMargins(dp(9), 0, dp(9), 0);
                       dotRow.addView(v, lp);
@@ -349,17 +470,17 @@ jobs:
                   dl.setMargins(0, 0, 0, dp(14));
                   col.addView(dotRow, dl);
 
-                  float ts = 26 * getResources().getDisplayMetrics().scaledDensity;
+                  float ts = 26 * ctx.getResources().getDisplayMetrics().scaledDensity;
                   for (int r = 0; r < 4; r++) {
-                      LinearLayout line = new LinearLayout(this);
+                      LinearLayout line = new LinearLayout(ctx);
                       line.setGravity(Gravity.CENTER);
                       for (int c = 0; c < 3; c++) {
                           final String k = ROWS[r][c];
                           View v;
                           if (k.isEmpty()) {
-                              v = new View(this);
+                              v = new View(ctx);
                           } else {
-                              Key key = new Key(this, k, ts);
+                              Key key = new Key(ctx, k, ts);
                               key.setOnClickListener(x -> press(k));
                               // Tıklanabilir görünümler Android 8+ sürümünde otomatik odaklanabilir olur;
                               // modern modda odak sadece bizim satır işaretimizdir.
@@ -378,17 +499,23 @@ jobs:
                       col.addView(line);
                   }
 
-                  TextView c = new TextView(this);
-                  c.setText("Yapımcı:Veysel Alemdar");
-                  c.setTextSize(14);
-                  c.setTextColor(0xFF6B7788);
+                  TextView cr = new TextView(ctx);
+                  cr.setText("Yapımcı:Veysel Alemdar");
+                  cr.setTextSize(14);
+                  cr.setTextColor(0xFF6B7788);
                   FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
                   cp.bottomMargin = dp(14);
-                  root.addView(c, cp);
+                  addView(cr, cp);
+              }
 
-                  setContentView(root);
+              @Override
+              protected void onAttachedToWindow() {
+                  super.onAttachedToWindow();
                   if (modern) mark(); else cells[1][1].requestFocus();
-                  overridePendingTransition(0, 0);
+                  col.setAlpha(0f);
+                  col.setScaleX(.94f);
+                  col.setScaleY(.94f);
+                  col.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(140).start();
               }
 
               // Modern mod: aktif satırın sol/orta/sağ tuşları vurgulanır.
@@ -409,7 +536,7 @@ jobs:
               }
 
               void press(String k) {
-                  if (done || busy || k.isEmpty()) return;
+                  if (fin || busy || k.isEmpty()) return;
                   if (k.equals("←")) {
                       if (!pin.isEmpty()) {
                           pin = pin.substring(0, pin.length() - 1);
@@ -432,8 +559,9 @@ jobs:
 
               void submit() {
                   String p = pin;
-                  if (mode == UNLOCK || mode == VERIFY) {
-                      if (Store.check(this, p)) ok(); else bad("Yanlış şifre");
+                  Context c = getContext();
+                  if (mode == PinActivity.UNLOCK || mode == PinActivity.VERIFY) {
+                      if (Store.check(c, p)) ok(); else bad("Yanlış şifre");
                   } else if (first == null) {
                       first = p;
                       pin = "";
@@ -441,7 +569,7 @@ jobs:
                       sub.setText("Şifreyi tekrar gir");
                       busy = false;
                   } else if (first.equals(p)) {
-                      Store.setPin(this, p);
+                      Store.setPin(c, p);
                       ok();
                   } else {
                       first = null;
@@ -450,18 +578,9 @@ jobs:
               }
 
               void ok() {
-                  done = true;
+                  fin = true;
                   for (Dot x : dots) x.set(0xFF35D07F);
-                  if (mode == UNLOCK) Store.send(this, 1, pkg, null);
-                  setResult(RESULT_OK);
-                  if (mode == CREATE_FIRST) {
-                      SettingsActivity.fresh = true;
-                      startActivity(new Intent(this, SettingsActivity.class));
-                  }
-                  col.postDelayed(() -> {
-                      finish();
-                      overridePendingTransition(0, 0);
-                  }, 70);
+                  col.animate().alpha(0f).setDuration(110).withEndAction(() -> cb.done(true)).start();
               }
 
               void bad(String m) {
@@ -481,32 +600,38 @@ jobs:
               }
 
               @Override
-              public boolean onKeyDown(int k, KeyEvent e) {
-                  boolean first = e.getRepeatCount() == 0;
+              public boolean dispatchKeyEvent(KeyEvent e) {
+                  int k = e.getKeyCode();
+                  if (ownBack && k == KeyEvent.KEYCODE_BACK) {
+                      if (e.getAction() == KeyEvent.ACTION_UP) cb.back();
+                      return true;
+                  }
+                  if (e.getAction() != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(e);
+                  boolean once = e.getRepeatCount() == 0;
                   if (k >= KeyEvent.KEYCODE_0 && k <= KeyEvent.KEYCODE_9) {
-                      if (first) press(String.valueOf(k - KeyEvent.KEYCODE_0));
+                      if (once) press(String.valueOf(k - KeyEvent.KEYCODE_0));
                       return true;
                   }
                   if (k >= KeyEvent.KEYCODE_NUMPAD_0 && k <= KeyEvent.KEYCODE_NUMPAD_9) {
-                      if (first) press(String.valueOf(k - KeyEvent.KEYCODE_NUMPAD_0));
+                      if (once) press(String.valueOf(k - KeyEvent.KEYCODE_NUMPAD_0));
                       return true;
                   }
                   if (k == KeyEvent.KEYCODE_DEL || k == KeyEvent.KEYCODE_FORWARD_DEL) {
-                      if (first) press("←");
+                      if (once) press("←");
                       return true;
                   }
                   if (modern) {
                       switch (k) {
                           case KeyEvent.KEYCODE_DPAD_LEFT:
-                              if (first) press(ROWS[row][0]);
+                              if (once) press(ROWS[row][0]);
                               return true;
                           case KeyEvent.KEYCODE_DPAD_CENTER:
                           case KeyEvent.KEYCODE_ENTER:
                           case KeyEvent.KEYCODE_NUMPAD_ENTER:
-                              if (first) press(ROWS[row][1]);
+                              if (once) press(ROWS[row][1]);
                               return true;
                           case KeyEvent.KEYCODE_DPAD_RIGHT:
-                              if (first) press(ROWS[row][2]);
+                              if (once) press(ROWS[row][2]);
                               return true;
                           case KeyEvent.KEYCODE_DPAD_UP:
                               row = (row + 3) & 3;
@@ -520,40 +645,7 @@ jobs:
                               break;
                       }
                   }
-                  return super.onKeyDown(k, e);
-              }
-
-              void goHome() {
-                  try {
-                      startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-                              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-                  } catch (Exception e) { }
-              }
-
-              @Override
-              public void onBackPressed() {
-                  if (mode == UNLOCK) {
-                      Store.send(this, 2, null, null);
-                      goHome();
-                  }
-                  finish();
-                  overridePendingTransition(0, 0);
-              }
-
-              @Override
-              protected void onStop() {
-                  super.onStop();
-                  if (mode == UNLOCK) Store.send(this, 2, null, null);
-                  if (!done && !isFinishing()) {
-                      if (mode == UNLOCK) goHome();
-                      finish();
-                  }
-              }
-
-              @Override
-              protected void onDestroy() {
-                  super.onDestroy();
-                  Store.down();
+                  return super.dispatchKeyEvent(e);
               }
           }
           EOF_X
@@ -585,7 +677,6 @@ jobs:
               @Override
               protected void onCreate(Bundle b) {
                   super.onCreate(b);
-                  Store.up();
                   if (fresh) {
                       fresh = false;
                       build();
@@ -603,12 +694,6 @@ jobs:
                   } else {
                       busy = false;
                   }
-              }
-
-              @Override
-              protected void onDestroy() {
-                  super.onDestroy();
-                  Store.down();
               }
 
               @Override
@@ -704,19 +789,12 @@ jobs:
           package com.vys.lock;
 
           import android.content.Context;
-          import android.content.Intent;
           import android.content.SharedPreferences;
-          import android.os.Handler;
-          import android.os.Looper;
-          import android.os.Process;
           import java.security.MessageDigest;
           import java.util.HashSet;
           import java.util.Set;
 
           final class Store {
-              static final String ACT = "com.vys.lock.E", PERM = "com.vys.lock.permission.IPC";
-
-              // Sadece servis sürecinde kullanılır; kilitli uygulama listesi bellekte tutulur.
               static volatile Set<String> cache;
 
               static SharedPreferences p(Context c) { return c.getSharedPreferences("s", 0); }
@@ -744,57 +822,24 @@ jobs:
 
               static void setModern(Context c, boolean b) { p(c).edit().putBoolean("md", b).apply(); }
 
-              static Set<String> locked(Context c) { return new HashSet<String>(p(c).getStringSet("l", new HashSet<String>())); }
-
-              // Servis tarafı
-              static boolean isLocked(Context c, String pkg) {
+              static Set<String> load(Context c) {
                   Set<String> s = cache;
                   if (s == null) {
-                      s = locked(c);
+                      s = new HashSet<String>(p(c).getStringSet("l", new HashSet<String>()));
                       cache = s;
                   }
-                  return s.contains(pkg);
+                  return s;
               }
 
-              static Set<String> current(Context c) {
-                  isLocked(c, "");
-                  return cache;
-              }
+              static boolean isLocked(Context c, String pkg) { return load(c).contains(pkg); }
 
-              // Arayüz tarafı: kaydet ve servise bildir
+              static Set<String> locked(Context c) { return new HashSet<String>(load(c)); }
+
               static void setLocked(Context c, Set<String> s) {
+                  cache = new HashSet<String>(s);
                   p(c).edit().putStringSet("l", new HashSet<String>(s)).apply();
-                  send(c, 3, null, s.toArray(new String[0]));
-              }
-
-              // Arayüz sürecinden servise mesaj: 1 = kilit açıldı, 2 = PIN ekranı kapandı, 3 = liste değişti
-              static void send(Context c, int t, String pkg, String[] list) {
-                  Intent i = new Intent(ACT).setPackage(c.getPackageName()).putExtra("t", t);
-                  if (pkg != null) i.putExtra("p", pkg);
-                  if (list != null) i.putExtra("l", list);
-                  c.sendBroadcast(i);
-              }
-
-              // Arayüz süreci: hiç ekran kalmayınca kısa süre sonra süreci kapatıp belleği boşaltır.
-              static int open;
-              static Handler h;
-              static final Runnable KILL = new Runnable() {
-                  @Override public void run() {
-                      if (open <= 0) Process.killProcess(Process.myPid());
-                  }
-              };
-
-              static void up() {
-                  open++;
-                  if (h != null) h.removeCallbacks(KILL);
-              }
-
-              static void down() {
-                  if (--open <= 0) {
-                      open = 0;
-                      if (h == null) h = new Handler(Looper.getMainLooper());
-                      h.postDelayed(KILL, 20000);
-                  }
+                  LockService sv = LockService.inst;
+                  if (sv != null) sv.apply();
               }
           }
           EOF_X
