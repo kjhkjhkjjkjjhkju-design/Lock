@@ -269,6 +269,7 @@ jobs:
           import android.content.Intent;
           import android.content.pm.PackageManager;
           import android.os.Bundle;
+          import android.view.KeyEvent;
 
           // Ayarlar için şifre doğrulama/oluşturma. Kilit ekranı normalde LockService içindeki katmandır;
           // katman açılamazsa UNLOCK modu yedek olarak burada çalışır.
@@ -277,6 +278,7 @@ jobs:
               int mode;
               String pkg;
               boolean fin;
+              PinView pv;
 
               @Override
               protected void onCreate(Bundle b) {
@@ -290,7 +292,8 @@ jobs:
                           title = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString();
                       } catch (Exception e) { }
                   }
-                  setContentView(new PinView(this, mode, title, Store.modern(this), false, this));
+                  pv = new PinView(this, mode, title, Store.modern(this), false, this);
+                  setContentView(pv);
                   overridePendingTransition(0, 0);
               }
 
@@ -314,6 +317,13 @@ jobs:
 
               @Override
               public void back() { }
+
+              // Modern modda hiçbir tuş odaklı olmadığı için tuş olayları görünüme kendiliğinden ulaşmaz;
+              // burada doğrudan iletilir.
+              @Override
+              public boolean dispatchKeyEvent(KeyEvent e) {
+                  return pv.dispatchKeyEvent(e) || super.dispatchKeyEvent(e);
+              }
 
               void goHome() {
                   try {
